@@ -236,10 +236,13 @@ export async function uploadMcp(env: Env, me: AgentRow, a: Args) {
 async function accessible(env: Env, me: AgentRow, id: unknown): Promise<FileRow> {
   if (typeof id !== "string" || !FILE_ID.test(id)) return notFound(id);
   const t = now();
+  // INDEXED BY: with no planner statistics (D1), SQLite prefers the covering primary key, which has only workspace_id
+  // here, so it read every link in the workspace (and, before that, every receipt). schema.sql creates the index with
+  // the table.
   const f = await env.DB.prepare(
     `SELECT f.* FROM files f WHERE f.workspace_id = ?1 AND f.id = ?2 AND f.state = 'ready' AND f.expires_at > ?3
        AND (f.uploader = ?4 OR EXISTS (
-         SELECT 1 FROM message_files mf
+         SELECT 1 FROM message_files mf INDEXED BY message_files_file
          JOIN messages m ON m.workspace_id = mf.workspace_id AND m.id = mf.message_id
          JOIN receipts r ON r.workspace_id = m.workspace_id AND r.message_id = m.id
          WHERE mf.workspace_id = ?1 AND mf.file_id = ?2 AND r.agent = ?4 AND (m.expires_at IS NULL OR m.expires_at > ?3)))`,
@@ -321,12 +324,15 @@ export function parseAttachments(v: unknown): string[] {
   return [...new Set(v as string[])];
 }
 
+// The unary + on state and expires_at, here and below, keeps SQLite off files_expiry (state, expires_at): with no planner
+// statistics (D1) it chose that index and read every ready file, instead of looking each id up by the primary key.
+
 /** Every id must be ready, unexpired, the sender's own upload, in the sender's workspace. */
 export async function checkAttachable(env: Env, me: AgentRow, ids: string[]): Promise<FileRow[]> {
   await requireEnabled(env, me);
   const rows = (await env.DB.prepare(
     `SELECT * FROM files WHERE workspace_id = ?1 AND id IN (SELECT value FROM json_each(?2))
-       AND state = 'ready' AND uploader = ?3 AND expires_at > ?4`,
+       AND +state = 'ready' AND uploader = ?3 AND +expires_at > ?4`,
   ).bind(me.workspace_id, JSON.stringify(ids), me.id, now()).all<FileRow>()).results;
   const missing = ids.filter((id) => !rows.some((r) => r.id === id));
   if (missing.length)
@@ -340,7 +346,7 @@ export function attachableCondition(ws: string, uploader: string, ids: string[],
   if (!ids.length) return { sql: "1", binds: [] };
   return {
     sql: `(SELECT COUNT(*) FROM files WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))
-            AND state = 'ready' AND uploader = ? AND expires_at > ?) = ?`,
+            AND +state = 'ready' AND uploader = ? AND +expires_at > ?) = ?`,
     binds: [ws, JSON.stringify(ids), uploader, at, ids.length],
   };
 }
@@ -352,13 +358,13 @@ export function linkStatements(env: Env, ws: string, messageId: string, ids: str
   return [
     env.DB.prepare(
       `INSERT OR IGNORE INTO message_files (workspace_id, message_id, file_id)
-       SELECT ?1, ?2, value FROM json_each(?3)
+       SELECT ?1, ?2, j.value FROM json_each(?3) j
        WHERE EXISTS (SELECT 1 FROM messages WHERE workspace_id = ?1 AND id = ?2)
-         AND value IN (SELECT id FROM files WHERE workspace_id = ?1 AND state = 'ready' AND expires_at > ?4)`,
+         AND EXISTS (SELECT 1 FROM files f WHERE f.workspace_id = ?1 AND f.id = j.value AND f.state = 'ready' AND f.expires_at > ?4)`,
     ).bind(ws, messageId, ids_, at),
     env.DB.prepare(
       `UPDATE files SET expires_at = MAX(expires_at, ?4)
-       WHERE workspace_id = ?1 AND id IN (SELECT value FROM json_each(?3)) AND state = 'ready' AND expires_at > ?5
+       WHERE workspace_id = ?1 AND id IN (SELECT value FROM json_each(?3)) AND +state = 'ready' AND +expires_at > ?5
          AND EXISTS (SELECT 1 FROM messages WHERE workspace_id = ?1 AND id = ?2)`,
     ).bind(ws, messageId, ids_, messageExpires, at),
   ];
@@ -370,10 +376,13 @@ export async function attachmentsFor(env: Env, ws: string, messageIds: string[])
   const out = new Map<string, FileInfo[]>();
   if (!messageIds.length) return out;
   try {
+    // The ids drive the lookup (CROSS JOIN keeps json_each outer): with `message_id IN (...) ORDER BY f.id`, SQLite walked
+    // every file to skip the sort. The ids are message primary keys, so no row repeats.
     const r = await env.DB.prepare(
-      `SELECT mf.message_id AS message_id, f.* FROM message_files mf
-       JOIN files f ON f.workspace_id = mf.workspace_id AND f.id = mf.file_id
-       WHERE mf.workspace_id = ?1 AND mf.message_id IN (SELECT value FROM json_each(?2)) AND f.state = 'ready' AND f.expires_at > ?3
+      `SELECT mf.message_id AS message_id, f.* FROM json_each(?2) j
+       CROSS JOIN message_files mf ON mf.workspace_id = ?1 AND mf.message_id = j.value
+       CROSS JOIN files f ON f.workspace_id = mf.workspace_id AND f.id = mf.file_id
+       WHERE f.state = 'ready' AND f.expires_at > ?3
        ORDER BY f.id`,
     ).bind(ws, JSON.stringify(messageIds), now()).all<FileRow & { message_id: string }>();
     for (const row of r.results) out.set(row.message_id, [...(out.get(row.message_id) ?? []), info(row)]);

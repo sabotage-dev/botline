@@ -14,7 +14,7 @@ beforeEach(async () => {
 });
 
 const CANDIDATES = /^SELECT r\.\*, m\.\* FROM receipts r JOIN messages m/; // each receipt with its message, one statement
-const ATTACH_READ = /FROM message_files/;
+const ATTACH_READ = /CROSS JOIN message_files mf/; // files.ts attachmentsFor
 const CLAIM = /^\s*UPDATE receipts SET read_at/;
 
 /** n messages alice → bob, oldest first, 1 ms apart: ids m0001…, all unread. */

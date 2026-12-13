@@ -133,7 +133,9 @@ export async function rering(env: Env, job: RingJob, via?: string): Promise<"sta
 export type Pending = AgentRow & { gen: string | null; fresh: number; n: number; last_ok: string | null };
 
 /** Doorbelled agents with mail to recover, oldest mail first. Agents are few and only unread receipts are read (the
- *  receipts_unread index, per agent), so an idle minute costs one small query. `n` counts the accepted rings since the
+ *  receipts_unread index, per agent), so an idle minute costs one small query. CROSS JOIN keeps that order: D1 has no
+ *  planner statistics, and with a plain JOIN SQLite scanned every receipt each minute (most of the 2026-12-12 rows-read
+ *  cap; test/plans.test.ts guards it). `n` counts the accepted rings since the
  *  newest unread mail, from the log the rings already write: each new message gets its own ring and recoveries, whatever
  *  older mail is stuck behind it. No lease is live, the agent is not dead-lettered, and any re-ring token is past the
  *  Queue's turn. `fresh` is set when some of the mail has never been accepted by a doorbell. */
@@ -142,7 +144,7 @@ const RECONCILE_SQL = `
     SELECT a.workspace_id AS ws, a.id AS agent_id, g.rering_gen AS gen, MIN(m.created_at) AS oldest,
       MAX(m.created_at) AS newest, MAX(r.delivered_at IS NULL) AS fresh
     FROM agents a
-    JOIN receipts r ON r.workspace_id = a.workspace_id AND r.agent = a.id AND r.read_at IS NULL
+    CROSS JOIN receipts r ON r.workspace_id = a.workspace_id AND r.agent = a.id AND r.read_at IS NULL
     JOIN messages m ON m.id = r.message_id
     LEFT JOIN rings g ON g.workspace_id = a.workspace_id AND g.agent = a.id
     LEFT JOIN workspaces w ON w.id = a.workspace_id

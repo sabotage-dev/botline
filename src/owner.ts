@@ -123,8 +123,11 @@ async function messages(env: Env, url: URL) {
      ORDER BY m.created_at DESC, m.id DESC LIMIT ?6`,
   ).bind(WS, now(), m?.[1] ?? null, m?.[2] ?? null, agent, limit + 1).all<Row & { hop_count: number; to_agents: string; expires_at: string | null }>()).results;
   const page = rows.slice(0, limit), t = Date.now();
-  const rc = (await env.DB.prepare("SELECT agent, message_id, delivered_at, read_at, acked_at FROM receipts WHERE workspace_id = ? AND message_id IN (SELECT value FROM json_each(?)) ORDER BY agent")
-    .bind(WS, JSON.stringify(page.map((x) => x.id))).all<Rx>()).results;
+  // The page's ids drive the lookup, as in store.ts partyView (an IN list with ORDER BY agent scanned every receipt).
+  const rc = (await env.DB.prepare(
+    `SELECT r.agent, r.message_id, r.delivered_at, r.read_at, r.acked_at FROM json_each(?2) j
+     CROSS JOIN receipts r ON r.workspace_id = ?1 AND r.message_id = j.value ORDER BY r.agent`,
+  ).bind(WS, JSON.stringify(page.map((x) => x.id))).all<Rx>()).results;
   const posts = await threadPosts(env, WS, page), last = page.at(-1);
   return {
     messages: page.map((x) => ({

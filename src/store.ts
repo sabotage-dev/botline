@@ -339,9 +339,11 @@ export async function send(env: Env, a: AgentRow, input: Args, defer: (p: Promis
   // Thread + hop count. A sender may raise hop_count but never lower it below the thread's max + 1.
   let hop = (given as number | null) ?? 0;
   if (thread) {
+    // r.workspace_id lets the receipt check use the receipts key; without it every receipt was scanned per message.
     const t = await env.DB.prepare(
       `SELECT COUNT(*) AS n, MAX(hop_count) AS max_hop,
-         SUM(from_agent = ?2 OR EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id AND r.agent = ?2)) AS mine
+         SUM(from_agent = ?2 OR EXISTS (SELECT 1 FROM receipts r WHERE r.workspace_id = m.workspace_id AND r.message_id = m.id
+           AND r.agent = ?2)) AS mine
        FROM messages m WHERE workspace_id = ?1 AND thread_id = ?3`,
     ).bind(ws, a.id, thread).first<{ n: number; max_hop: number; mine: number }>();
     if (!t || t.n === 0) throw new ApiError(404, "unknown_thread", { thread_id: thread });
@@ -501,9 +503,11 @@ export async function threadPosts(env: Env, ws: string, rows: { needs: string; t
  *  false here. */
 async function partyView(env: Env, a: AgentRow, rows: MessageRow[]) {
   const deleg = await delegationOn(env, a.workspace_id);
-  // SELECT *: trust_at_send exists only after migrate.mjs.
+  // r.*: trust_at_send exists only after migrate.mjs. The ids drive the lookup (CROSS JOIN keeps json_each outer, each id
+  // one search of the receipts key): with `message_id IN (...) ORDER BY agent`, SQLite walked every receipt in the
+  // workspace through receipts_unread to skip the sort. The ids are message primary keys, so no row repeats.
   const rc = await env.DB.prepare(
-    `SELECT * FROM receipts WHERE workspace_id = ? AND message_id IN (SELECT value FROM json_each(?)) ORDER BY agent`,
+    `SELECT r.* FROM json_each(?2) j CROSS JOIN receipts r ON r.workspace_id = ?1 AND r.message_id = j.value ORDER BY r.agent`,
   ).bind(a.workspace_id, JSON.stringify(rows.map((x) => x.id))).all<ReceiptRow>();
   const posts = await threadPosts(env, a.workspace_id, rows), after = overdueAfter(env), t = Date.now();
   const enriched = new Map((await withAttachments(env, a.workspace_id, rows.map(toMessage))).map((m) => [m.id, m]));
