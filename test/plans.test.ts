@@ -19,10 +19,11 @@ const BOUND = 40;  // rows one statement may read when the agents involved hold 
 
 type Meta = { meta?: { rows_read?: number } };
 /** A D1Database that records, per SQL text, the most rows one run of it read. first() runs as all(), the same rows.
- *  raw(), exec() and dump() report no rows read, so they throw: a statement moved to one of them must not leave the
- *  meter unseen. */
+ *  raw(), exec() and dump() report no rows read, so they throw, and are recorded in `unmetered` first: a caller that
+ *  catches the throw (a send's ring does) must not hide a statement from the meter. */
 function meteredDb(db: D1Database) {
-  const most = new Map<string, number>();
+  const most = new Map<string, number>(), unmetered: string[] = [];
+  const refuse = (what: string): never => { unmetered.push(what); throw new Error(`meteredDb: ${what} is not metered`); };
   const note = (sql: string, r: Meta) => {
     const n = r.meta?.rows_read;
     if (typeof n !== "number") throw new Error("meteredDb: this D1 reports no meta.rows_read");
@@ -41,7 +42,7 @@ function meteredDb(db: D1Database) {
       },
       all: async () => { const r = await real.all(); note(sql, r); return r; },
       run: async () => { const r = await real.run(); note(sql, r); return r; },
-      raw: () => { throw new Error(`meteredDb: raw() is not metered: ${sql}`); },
+      raw: () => refuse(`raw(): ${sql}`),
     });
     return s as unknown as D1PreparedStatement & W;
   };
@@ -52,19 +53,22 @@ function meteredDb(db: D1Database) {
       rs.forEach((r, i) => note(ws[i].sql, r));
       return rs;
     },
-    exec: (sql: string) => { throw new Error(`meteredDb: exec() is not metered: ${sql}`); },
+    exec: (sql: string) => refuse(`exec(): ${sql}`),
     withSession: () => { throw new Error("meteredDb: withSession is not wrapped"); },
-    dump: () => { throw new Error("meteredDb: dump() is not metered"); },
+    dump: () => refuse("dump()"),
   } as unknown as D1Database;
-  return { db: metered, most };
+  return { db: metered, most, unmetered };
 }
 
 const flat = (sql: string) => sql.replace(/\s+/g, " ").trim();
+/** Receipts looked up for a list of message ids (store.ts partyView, owner.ts messages), old and new form, by the
+ *  statement's top-level source: no parenthesis before FROM, so an EXISTS (... FROM receipts ...) elsewhere never matches. */
+const RECEIPTS_BY_IDS = /^SELECT [^()]* FROM (json_each\(\?2\) j CROSS JOIN receipts r ON|receipts WHERE workspace_id = \?1? AND message_id IN)/;
 /** The statements the 2026-12-12 fix changed (plus the watch URL's count), by a fragment the old and new text share. */
 const GUARDED: Record<string, RegExp> = {
   "reconcile": /WITH pending AS/,
   "watch URL count": /MAX\(m\.created_at\) AS latest FROM receipts/,
-  "party view receipts": /^SELECT (r\.)?\* FROM .*receipts/,
+  "party view receipts": RECEIPTS_BY_IDS,
   "attachments": /^SELECT mf\.message_id AS message_id, f\.\* FROM/,
   "file access": /^SELECT f\.\* FROM files f WHERE/,
   "send thread check": /MAX\(hop_count\) AS max_hop/,
@@ -120,11 +124,13 @@ describe("rows read per statement on the hot paths", () => {
     const first = await send(env, bob, { to: ["alice"], subject: "q", body: "b", needs: "reply", attachments: [BOB1] });
     const thr = first.message.thread_id, mid = first.message.id;
 
-    const { db, most } = meteredDb(env.DB);
+    const { db, most, unmetered } = meteredDb(env.DB);
     const m: Env = { ...env, DB: db };
     expect((await pendingRings(m)).map((p) => p.id)).toEqual(["alice"]);                      // the every-minute reconcile
     expect(await (await signal(m, new URL(`https://x/v1/signal?token=${TOKEN}`))).json()).toMatchObject({ unread: 1 });
-    expect((await store.messageById(m, alice, mid)).message.attachments).toHaveLength(1);    // message_get
+    const byId = (await store.messageById(m, alice, mid)).message;                           // message_get
+    expect(byId.attachments).toHaveLength(1);
+    expect(byId.receipts.map((r: { agent: string }) => r.agent)).toEqual(["alice"]);
     expect((await store.thread(m, alice, thr)).messages).toHaveLength(1);                    // thread_get
     expect((await files.meta(m, alice, BOB1)).file.id).toBe(BOB1);                           // a recipient reads the file
     expect((await store.inbox(m, alice, { unread: true, since: null, surface: "rest" })).messages).toHaveLength(1);
@@ -134,6 +140,7 @@ describe("rows read per statement on the hot paths", () => {
       .message.attachments).toHaveLength(1);
 
     // Each statement this guards was metered (a path that stopped reaching it would pass vacuously).
+    expect(unmetered).toEqual([]);
     const seen = [...most.keys()].map(flat);
     expect(Object.entries(GUARDED).filter(([, re]) => !seen.some((s) => re.test(s))).map(([name]) => name)).toEqual([]);
     const over = [...most].filter(([, n]) => n > BOUND).map(([sql, n]) => `${n} rows: ${flat(sql).slice(0, 160)}`);
@@ -142,13 +149,15 @@ describe("rows read per statement on the hot paths", () => {
 
   it("the owner page's receipt read stays under it too", async () => {
     await send(env, bob, { to: ["alice"], subject: "q", body: "b" });
-    const { db, most } = meteredDb(env.DB);
+    const { db, most, unmetered } = meteredDb(env.DB);
     const KEY = "k".repeat(40), url = new URL("https://x/v1/owner/messages?limit=1");
     const res = await handleOwner(new Request(url, { headers: { authorization: `Bearer ${KEY}` } }),
       { ...env, DB: db, OWNER_KEY: KEY }, url, url.pathname);
-    expect((await res!.json<{ messages: unknown[] }>()).messages).toHaveLength(1);
+    const page = await res!.json<{ messages: { recipients: { agent: string }[] }[] }>();
+    expect(page.messages.map((x) => x.recipients.map((r) => r.agent))).toEqual([["alice"]]);
+    expect(unmetered).toEqual([]);
     // Only the receipt read: the page's own list walks the workspace newest first by design (owner-only, by hand).
-    const rc = [...most].filter(([sql]) => /read_at, (r\.)?acked_at FROM/.test(flat(sql)));
+    const rc = [...most].filter(([sql]) => RECEIPTS_BY_IDS.test(flat(sql)));
     expect(rc).toHaveLength(1);
     expect(rc[0][1]).toBeLessThanOrEqual(BOUND);
   });
