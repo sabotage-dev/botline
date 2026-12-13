@@ -7,6 +7,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { pendingRings } from "../src/doorbell";
 import * as files from "../src/files";
+import { handleOwner } from "../src/owner";
 import { signal } from "../src/signal";
 import * as store from "../src/store";
 import type { AgentRow, Env } from "../src/store";
@@ -17,7 +18,9 @@ const NOISE = 300; // unrelated, older messages (carol -> dave), each with a rec
 const BOUND = 40;  // rows one statement may read when the agents involved hold a handful of messages
 
 type Meta = { meta?: { rows_read?: number } };
-/** A D1Database that records, per SQL text, the most rows one run of it read. first() runs as all(), the same rows. */
+/** A D1Database that records, per SQL text, the most rows one run of it read. first() runs as all(), the same rows.
+ *  raw(), exec() and dump() report no rows read, so they throw: a statement moved to one of them must not leave the
+ *  meter unseen. */
 function meteredDb(db: D1Database) {
   const most = new Map<string, number>();
   const note = (sql: string, r: Meta) => {
@@ -38,7 +41,7 @@ function meteredDb(db: D1Database) {
       },
       all: async () => { const r = await real.all(); note(sql, r); return r; },
       run: async () => { const r = await real.run(); note(sql, r); return r; },
-      raw: (o?: { columnNames?: boolean }) => real.raw(o as { columnNames: true }),
+      raw: () => { throw new Error(`meteredDb: raw() is not metered: ${sql}`); },
     });
     return s as unknown as D1PreparedStatement & W;
   };
@@ -49,13 +52,27 @@ function meteredDb(db: D1Database) {
       rs.forEach((r, i) => note(ws[i].sql, r));
       return rs;
     },
-    exec: (sql: string) => db.exec(sql),
+    exec: (sql: string) => { throw new Error(`meteredDb: exec() is not metered: ${sql}`); },
     withSession: () => { throw new Error("meteredDb: withSession is not wrapped"); },
-    dump: () => db.dump(),
+    dump: () => { throw new Error("meteredDb: dump() is not metered"); },
   } as unknown as D1Database;
   return { db: metered, most };
 }
 
+const flat = (sql: string) => sql.replace(/\s+/g, " ").trim();
+/** The statements the 2026-12-12 fix changed (plus the watch URL's count), by a fragment the old and new text share. */
+const GUARDED: Record<string, RegExp> = {
+  "reconcile": /WITH pending AS/,
+  "watch URL count": /MAX\(m\.created_at\) AS latest FROM receipts/,
+  "party view receipts": /^SELECT (r\.)?\* FROM .*receipts/,
+  "attachments": /^SELECT mf\.message_id AS message_id, f\.\* FROM/,
+  "file access": /^SELECT f\.\* FROM files f WHERE/,
+  "send thread check": /MAX\(hop_count\) AS max_hop/,
+  "attachable check": /^SELECT \* FROM files WHERE workspace_id = \?1 AND id IN/,
+  "send insert with attachments": /^INSERT INTO messages .*FROM files/,
+  "link insert": /^INSERT OR IGNORE INTO message_files/,
+  "link update": /^UPDATE files SET expires_at = MAX/,
+};
 const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
 const TOKEN = "sig_" + "p".repeat(32);
 const fid = (tag: string) => `fil_${tag.padEnd(26, "0")}`; // files.ts FILE_ID: 26 base32 characters
@@ -116,8 +133,23 @@ describe("rows read per statement on the hot paths", () => {
     expect((await send(m, alice, { to: ["bob"], thread_id: thr, reply_to: mid, subject: "a", body: "b", attachments: [ALICE1] }))
       .message.attachments).toHaveLength(1);
 
-    expect(most.size).toBeGreaterThan(15); // the meter saw the paths
-    const over = [...most].filter(([, n]) => n > BOUND).map(([sql, n]) => `${n} rows: ${sql.replace(/\s+/g, " ").slice(0, 160)}`);
+    // Each statement this guards was metered (a path that stopped reaching it would pass vacuously).
+    const seen = [...most.keys()].map(flat);
+    expect(Object.entries(GUARDED).filter(([, re]) => !seen.some((s) => re.test(s))).map(([name]) => name)).toEqual([]);
+    const over = [...most].filter(([, n]) => n > BOUND).map(([sql, n]) => `${n} rows: ${flat(sql).slice(0, 160)}`);
     expect(over).toEqual([]);
+  });
+
+  it("the owner page's receipt read stays under it too", async () => {
+    await send(env, bob, { to: ["alice"], subject: "q", body: "b" });
+    const { db, most } = meteredDb(env.DB);
+    const KEY = "k".repeat(40), url = new URL("https://x/v1/owner/messages?limit=1");
+    const res = await handleOwner(new Request(url, { headers: { authorization: `Bearer ${KEY}` } }),
+      { ...env, DB: db, OWNER_KEY: KEY }, url, url.pathname);
+    expect((await res!.json<{ messages: unknown[] }>()).messages).toHaveLength(1);
+    // Only the receipt read: the page's own list walks the workspace newest first by design (owner-only, by hand).
+    const rc = [...most].filter(([sql]) => /read_at, (r\.)?acked_at FROM/.test(flat(sql)));
+    expect(rc).toHaveLength(1);
+    expect(rc[0][1]).toBeLessThanOrEqual(BOUND);
   });
 });
